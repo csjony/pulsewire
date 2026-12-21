@@ -1,0 +1,27 @@
+{{- range $c := list "ingest" "sink" "query" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pulsewire.fullname" $ }}-{{ $c }}
+  labels:
+    {{- include "pulsewire.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $c }}
+spec:
+  selector:
+    {{- include "pulsewire.selector" (dict "root" $ "component" $c) | nindent 4 }}
+  ports:
+    {{- if eq $c "ingest" }}
+    - name: grpc
+      port: {{ $.Values.service.ingestPort }}
+      targetPort: grpc
+      appProtocol: grpc
+    {{- else if eq $c "query" }}
+    - name: http
+      port: {{ $.Values.service.queryPort }}
+      targetPort: http
+    {{- end }}
+    - name: ops
+      port: 9090
+      targetPort: ops
+{{- end }}

@@ -1,0 +1,11 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "pulsewire.fullname" . }}-ingest
+  labels:
+    {{- include "pulsewire.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.ingest.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "pulsewire.selector" (dict "root" $ "component" "ingest") | nindent 6 }}

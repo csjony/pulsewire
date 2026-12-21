@@ -1,0 +1,10 @@
+apiVersion: v2
+name: pulsewire
+description: Event ingestion pipeline (gRPC ingest, Kafka, ClickHouse sink and query API)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/csjony/pulsewire
+sources:
+  - https://github.com/csjony/pulsewire
+keywords: [events, analytics, kafka, clickhouse, grpc]

@@ -1,0 +1,20 @@
+groups:
+  - name: pulsewire
+    rules:
+      - alert: PulsewireIngestUnavailable
+        expr: sum(rate(pulsewire_ingest_events_total{outcome="unavailable"}[5m])) > 0
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: Ingest cannot reach Redis or Kafka and is refusing events.
+      - alert: PulsewireSinkInsertFailing
+        expr: sum(rate(pulsewire_sink_insert_errors_total[5m])) > 0
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: The sink cannot write to ClickHouse; Kafka lag is growing.
+      - alert: PulsewireDeadLetters
+        expr: sum(increase(pulsewire_sink_records_total{outcome="dead_letter"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Records were sent to the dead-letter topic in the last hour.

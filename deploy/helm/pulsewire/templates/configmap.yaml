@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pulsewire.fullname" . }}
+  labels:
+    {{- include "pulsewire.labels" . | nindent 4 }}
+data:
+  PULSEWIRE_KAFKA_BROKERS: {{ .Values.kafka.brokers | quote }}
+  PULSEWIRE_EVENTS_TOPIC: {{ .Values.kafka.eventsTopic | quote }}
+  PULSEWIRE_DLQ_TOPIC: {{ .Values.kafka.dlqTopic | quote }}
+  PULSEWIRE_CREATE_TOPICS: {{ .Values.kafka.createTopics | quote }}
+  PULSEWIRE_TOPIC_PARTITIONS: {{ .Values.kafka.partitions | quote }}
+  PULSEWIRE_REDIS_ADDR: {{ .Values.redis.addr | quote }}
+  PULSEWIRE_CLICKHOUSE_ADDR: {{ .Values.clickhouse.addr | quote }}
+  PULSEWIRE_CLICKHOUSE_DB: {{ .Values.clickhouse.database | quote }}
+  PULSEWIRE_CLICKHOUSE_USER: {{ .Values.clickhouse.user | quote }}
+  PULSEWIRE_RATE_PER_SECOND: {{ .Values.ingest.rateLimit.perSecond | quote }}
+  PULSEWIRE_RATE_BURST: {{ .Values.ingest.rateLimit.burst | quote }}
+  PULSEWIRE_DEDUP_WINDOW: {{ .Values.ingest.dedupWindow | quote }}
+  PULSEWIRE_SINK_MAX_BATCH: {{ .Values.sink.maxBatch | quote }}
+  PULSEWIRE_GRPC_ADDR: ":{{ .Values.service.ingestPort }}"
+  PULSEWIRE_HTTP_ADDR: ":{{ .Values.service.queryPort }}"
+  PULSEWIRE_OPS_ADDR: ":9090"
+  {{- with .Values.otlpEndpoint }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ . | quote }}
+  {{- end }}

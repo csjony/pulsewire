@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package pulsewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/csjony/pulsewire/gen/pulsewire/v1;pulsewirev1";
+
+// IngestService accepts product events from client apps and backends.
+// Every event is checked, rate limited per tenant, de-duplicated by id and
+// then written to Kafka. Nothing is acknowledged before Kafka has it.
+service IngestService {
+  // Publish sends one event.
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  // PublishBatch sends up to 500 events. Each event gets its own result, so
+  // one bad event never fails the rest of the batch.
+  rpc PublishBatch(PublishBatchRequest) returns (PublishBatchResponse);
+}
+
+// Event is one thing that happened in a tenant's product.
+message Event {
+  // Client-chosen id, 8 to 64 characters of [A-Za-z0-9_-]. Re-sending the
+  // same id within the dedup window is answered with STATUS_DUPLICATE.
+  string id = 1;
+  // Tenant the event belongs to. Must match the tenant of the API key.
+  string tenant_id = 2;
+  // Dotted event name such as "checkout.completed".
+  string type = 3;
+  // When the event happened on the client. Defaults to the receive time.
+  google.protobuf.Timestamp occurred_at = 4;
+  // Small string attributes used for filtering (at most 32).
+  map<string, string> attributes = 5;
+  // Optional opaque payload, at most 32 KiB.
+  bytes payload = 6;
+}
+
+message PublishRequest {
+  Event event = 1;
+}
+
+// Status is the outcome for one event.
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  // Written to Kafka.
+  STATUS_ACCEPTED = 1;
+  // Already accepted earlier with the same id; not written again.
+  STATUS_DUPLICATE = 2;
+  // Failed validation or the tenant's rate limit; see error.
+  STATUS_REJECTED = 3;
+}
+
+message PublishResponse {
+  PublishResult result = 1;
+}
+
+message PublishResult {
+  string id = 1;
+  Status status = 2;
+  // Human-readable reason when status is STATUS_REJECTED.
+  string error = 3;
+  // Set when the tenant is over its rate limit.
+  int64 retry_after_ms = 4;
+}
+
+message PublishBatchRequest {
+  repeated Event events = 1;
+}
+
+message PublishBatchResponse {
+  repeated PublishResult results = 1;
+}

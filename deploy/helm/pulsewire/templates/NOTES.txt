@@ -1,0 +1,8 @@
+Pulsewire is installed.
+
+gRPC ingest:  {{ include "pulsewire.fullname" . }}-ingest:{{ .Values.service.ingestPort }}
+Query API:    http://{{ include "pulsewire.fullname" . }}-query:{{ .Values.service.queryPort }}/v1/counts
+
+Before the pods become ready, create these secrets in namespace {{ .Release.Namespace }}:
+  kubectl create secret generic {{ .Values.apiKeysSecret }} --from-literal=api-keys='tenant=<sha256 of key>'
+  kubectl create secret generic {{ .Values.clickhouse.passwordSecret }} --from-literal=password='<clickhouse password>'

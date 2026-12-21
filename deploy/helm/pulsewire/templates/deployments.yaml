@@ -1,0 +1,5 @@
+{{ include "pulsewire.deployment" (dict "root" $ "component" "ingest" "values" .Values.ingest "port" .Values.service.ingestPort "portName" "grpc") }}
+---
+{{ include "pulsewire.deployment" (dict "root" $ "component" "sink" "values" .Values.sink "port" 0 "portName" "") }}
+---
+{{ include "pulsewire.deployment" (dict "root" $ "component" "query" "values" .Values.query "port" .Values.service.queryPort "portName" "http") }}

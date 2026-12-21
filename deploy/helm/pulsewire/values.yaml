@@ -1,0 +1,82 @@
+image:
+  repository: ghcr.io/csjony/pulsewire
+  tag: ""          # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Backing services are not part of this chart; point at your own Kafka,
+# Redis and ClickHouse (managed services or separate charts).
+kafka:
+  brokers: "kafka:9092"
+  eventsTopic: pulsewire.events.v1
+  dlqTopic: pulsewire.events.v1.dlq
+  # The sink creates both topics at start-up when true.
+  createTopics: true
+  partitions: 6
+redis:
+  addr: "redis-master:6379"
+clickhouse:
+  addr: "clickhouse:9000"
+  database: default
+  user: pulsewire
+  # Secret holding the password under key "password".
+  passwordSecret: pulsewire-clickhouse
+
+# Secret holding API keys under key "api-keys", in the form
+# "tenant=sha256hex,tenant2=sha256hex". Create it outside the chart.
+apiKeysSecret: pulsewire-api-keys
+
+ingest:
+  replicas: 2
+  rateLimit:
+    perSecond: 200
+    burst: 1000
+  dedupWindow: 24h
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 256Mi }
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    minAvailable: 1
+
+sink:
+  replicas: 2       # extra replicas above the partition count sit idle
+  maxBatch: 5000
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+query:
+  replicas: 2
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 128Mi }
+
+service:
+  ingestPort: 8080
+  queryPort: 8081
+
+# OTLP endpoint for traces, for example http://otel-collector:4317.
+otlpEndpoint: ""
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile: { type: RuntimeDefault }
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: ["ALL"] }
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
