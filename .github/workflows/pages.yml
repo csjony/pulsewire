@@ -1,0 +1,75 @@
+name: Demo site
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start the whole stack
+        run: docker compose -f deploy/compose.yaml up -d --build --wait --wait-timeout 300
+      - name: Load test through the gRPC API
+        run: |
+          for i in 1 2 3 4 5; do
+            go run ./cmd/loadgen -addr localhost:8080 -key demo-key -tenant demo -n 4000 2>&1 | tee -a loadgen.txt
+            sleep 20
+          done
+          go run ./cmd/loadgen -addr localhost:8080 -key demo-key -tenant demo -n 4000 -replay 10 2>&1 | tee -a loadgen.txt
+          sleep 30
+      - name: Ask the query API what arrived
+        run: |
+          mkdir -p site/shots
+          from=$(date -u -d '-2 hours' +%Y-%m-%dT%H:%M:%SZ)
+          curl -fsS -H 'x-api-key: demo-key' 'localhost:8081/v1/top-types?limit=5' | jq . > top.json
+          curl -fsS -H 'x-api-key: demo-key' "localhost:8081/v1/counts?type=checkout.completed&interval=5m&from=$from" | jq . > counts.json
+          cat top.json counts.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Screenshot the Grafana dashboard
+        run: |
+          npm i --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+          node .github/scripts/shots.mjs http://localhost:3000 site/shots
+      - name: Build the page
+        run: |
+          python3 - <<'PY'
+          import html, json, re, subprocess
+          from datetime import datetime, timezone
+          log = open("loadgen.txt").read()
+          lines = [l.split(" ", 2)[-1] for l in log.splitlines() if "sent " in l]
+          sent = sum(int(m) for m in re.findall(r"sent (\d+) events", log))
+          page = open("demo/index.html").read()
+          page = page.replace("{{SENT}}", f"{sent:,}")
+          page = page.replace("{{WHEN}}", datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC"))
+          page = page.replace("{{TOP}}", html.escape(open("top.json").read()))
+          page = page.replace("{{COUNTS}}", html.escape(open("counts.json").read()))
+          page = page.replace("{{CHECK}}", html.escape("\n".join(lines)))
+          open("site/index.html", "w").write(page)
+          PY
+          cp demo/demo.css site/
+      - if: failure()
+        run: docker compose -f deploy/compose.yaml logs --tail 60
+      - name: Publish to GitHub Pages
+        if: github.ref == 'refs/heads/main'
+        run: |
+          cd site
+          touch .nojekyll
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898283+github-actions[bot]@users.noreply.github.com" commit -qm "Demo site for ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" gh-pages

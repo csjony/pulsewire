@@ -6,6 +6,8 @@ Pulsewire takes product events (page views, sign-ups, checkouts) from apps and b
 
 > Portfolio project by Md. Jamshedul Hoque, built with AI-assisted engineering. Every behaviour described here is covered by the tests in this repo.
 
+**[See a real load test](https://csjony.github.io/pulsewire/)**: CI starts the whole stack, sends events through the gRPC API (including retried batches, with `go run ./cmd/loadgen -replay`), and publishes the Grafana dashboard and the query API's answers.
+
 [![CI](https://github.com/csjony/pulsewire/actions/workflows/ci.yml/badge.svg)](https://github.com/csjony/pulsewire/actions/workflows/ci.yml)
 
 ## Architecture

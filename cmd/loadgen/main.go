@@ -26,6 +26,7 @@ func main() {
 	tenant := flag.String("tenant", "demo", "tenant id")
 	total := flag.Int("n", 5000, "events to send")
 	batch := flag.Int("batch", 100, "events per call")
+	replay := flag.Int("replay", 0, "batches to send a second time at the end, as a client retry would")
 	flag.Parse()
 
 	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -38,6 +39,7 @@ func main() {
 
 	counts := map[pulsewirev1.Status]int{}
 	start := time.Now()
+	var kept [][]*pulsewirev1.Event
 	for sent := 0; sent < *total; sent += *batch {
 		n := min(*batch, *total-sent)
 		events := make([]*pulsewirev1.Event, n)
@@ -50,13 +52,27 @@ func main() {
 				Attributes: map[string]string{"plan": []string{"free", "pro", "team"}[rand.IntN(3)]},
 			}
 		}
-		resp, err := client.PublishBatch(ctx, &pulsewirev1.PublishBatchRequest{Events: events}, grpc.WaitForReady(true))
-		if err != nil {
-			log.Fatalf("publish: %v", err)
+		if len(kept) < *replay {
+			kept = append(kept, events)
 		}
-		for _, r := range resp.GetResults() {
-			counts[r.GetStatus()]++
-		}
+		publish(ctx, client, events, counts)
 	}
 	log.Printf("sent %d events in %s: %v", *total, time.Since(start).Round(time.Millisecond), counts)
+	if len(kept) > 0 {
+		again := map[pulsewirev1.Status]int{}
+		for _, events := range kept {
+			publish(ctx, client, events, again)
+		}
+		log.Printf("sent %d batches again with the same event ids: %v", len(kept), again)
+	}
+}
+
+func publish(ctx context.Context, client pulsewirev1.IngestServiceClient, events []*pulsewirev1.Event, counts map[pulsewirev1.Status]int) {
+	resp, err := client.PublishBatch(ctx, &pulsewirev1.PublishBatchRequest{Events: events}, grpc.WaitForReady(true))
+	if err != nil {
+		log.Fatalf("publish: %v", err)
+	}
+	for _, r := range resp.GetResults() {
+		counts[r.GetStatus()]++
+	}
 }

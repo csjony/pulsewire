@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulsewire: product event ingestion with Go, Kafka and ClickHouse</title>
+<meta name="description" content="Three Go services take product events over gRPC, queue them in Kafka, store them in ClickHouse and serve per-minute analytics, with exactly-once counting, Prometheus and Grafana.">
+<link rel="stylesheet" href="demo.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="./">Pulsewire <small>event ingestion</small></a>
+  <nav><a href="https://github.com/csjony/pulsewire">Source on GitHub</a></nav>
+</div></header>
+<main class="wrap">
+  <section class="hero">
+    <h1>Every product event counted once, and queryable in seconds.</h1>
+    <p>Pulsewire takes page views, sign-ups and checkouts over gRPC, protects itself with per-tenant rate limits and de-duplication in Redis, queues events in Kafka, stores them in ClickHouse, and serves per-minute analytics over HTTP. It runs as three small Go services with a Helm chart, Prometheus metrics, Grafana dashboards and OpenTelemetry tracing.</p>
+    <div class="chips"><span class="chip">Go</span><span class="chip">gRPC, Protobuf</span><span class="chip">Kafka</span><span class="chip">ClickHouse</span><span class="chip">Redis</span><span class="chip">Kubernetes, Helm</span><span class="chip">Prometheus, Grafana</span><span class="chip">OpenTelemetry</span></div>
+  </section>
+  <section class="wide">
+    <h2>A real load test, run by CI</h2>
+    <p class="muted">CI starts the whole stack (Kafka, Redis, ClickHouse, the three services, Prometheus and Grafana), sends {{SENT}} events through the gRPC API in bursts, including retried batches, then saves the dashboard and asks the query API what arrived. Run on {{WHEN}}.</p>
+    <img src="shots/grafana.png" alt="The Grafana dashboard during the load test">
+  </section>
+  <section class="grid two" style="margin-top:22px">
+    <div><h3>Top event types (query API)</h3><pre class="term">{{TOP}}</pre></div>
+    <div><h3>Checkouts per minute (query API)</h3><pre class="term">{{COUNTS}}</pre></div>
+  </section>
+  <section style="margin-top:22px">
+    <h3>Counted exactly once</h3>
+    <pre class="term">{{CHECK}}</pre>
+  </section>
+</main>
+<footer class="wrap">Pulsewire is a portfolio project by Md. Jamshedul Hoque, built with AI-assisted engineering.</footer>
+</body>
+</html>
