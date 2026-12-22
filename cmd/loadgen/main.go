@@ -59,6 +59,8 @@ func main() {
 	}
 	log.Printf("sent %d events in %s: %v", *total, time.Since(start).Round(time.Millisecond), counts)
 	if len(kept) > 0 {
+		// A client that timed out retries a little later with the same event ids.
+		time.Sleep(6 * time.Second)
 		again := map[pulsewirev1.Status]int{}
 		for _, events := range kept {
 			publish(ctx, client, events, again)

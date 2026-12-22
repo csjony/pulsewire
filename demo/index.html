@@ -20,7 +20,7 @@
   </section>
   <section class="wide">
     <h2>A real load test, run by CI</h2>
-    <p class="muted">CI starts the whole stack (Kafka, Redis, ClickHouse, the three services, Prometheus and Grafana), sends {{SENT}} events through the gRPC API in bursts, including retried batches, then saves the dashboard and asks the query API what arrived. Run on {{WHEN}}.</p>
+    <p class="muted">CI starts the whole stack (Kafka, Redis, ClickHouse, the three services, Prometheus and Grafana), sends {{SENT}} events through the gRPC API: steady traffic, retried batches, and one burst far over the tenant's rate limit, then saves the dashboard and asks the query API what arrived. Run on {{WHEN}}.</p>
     <img src="shots/grafana.png" alt="The Grafana dashboard during the load test">
   </section>
   <section class="grid two" style="margin-top:22px">
@@ -28,7 +28,8 @@
     <div><h3>Checkouts per minute (query API)</h3><pre class="term">{{COUNTS}}</pre></div>
   </section>
   <section style="margin-top:22px">
-    <h3>Counted exactly once</h3>
+    <h3>What the gRPC API answered</h3>
+    <p class="muted">Retried events come back as duplicates and are not counted again; events over the rate limit are refused straight away.</p>
     <pre class="term">{{CHECK}}</pre>
   </section>
 </main>
