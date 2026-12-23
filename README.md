@@ -1,18 +1,48 @@
+<div align="center">
+
 # Pulsewire
 
-**Product event ingestion you can trust: every event counted once, queryable in seconds.**
+**Product event ingestion you can trust: every event counted once, queryable in seconds. Go, gRPC, Redis, Kafka, ClickHouse and Kubernetes.**
 
-Pulsewire takes product events (page views, sign-ups, checkouts) from apps and backends over gRPC, protects the pipeline with per-tenant rate limits and dedup, queues events in Kafka, stores them in ClickHouse, and serves per-minute analytics over a small HTTP API. It runs as three small Go services, ships with a Helm chart for Kubernetes and has Prometheus metrics, Grafana dashboards and OpenTelemetry tracing built in.
+<p><a href="https://csjony.github.io/pulsewire/"><img alt="See the load test" src="https://img.shields.io/badge/See%20the%20load%20test-from%20the%20last%20push-1e293b?style=for-the-badge"></a></p>
 
-> Portfolio project by Md. Jamshedul Hoque, built with AI-assisted engineering. Every behaviour described here is covered by the tests in this repo.
+<p><a href="https://github.com/csjony/pulsewire/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/csjony/pulsewire/actions/workflows/ci.yml/badge.svg"></a>
+<a href="https://github.com/csjony/pulsewire/actions/workflows/pages.yml"><img alt="Demo site build" src="https://github.com/csjony/pulsewire/actions/workflows/pages.yml/badge.svg"></a><br>
+<img alt="Go" src="https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white">
+<img alt="gRPC" src="https://img.shields.io/badge/gRPC-244C5A?style=flat-square">
+<img alt="Kafka" src="https://img.shields.io/badge/Kafka-231F20?style=flat-square&logo=apachekafka&logoColor=white">
+<img alt="ClickHouse" src="https://img.shields.io/badge/ClickHouse-FFCC01?style=flat-square&logo=clickhouse&logoColor=white">
+<img alt="Redis" src="https://img.shields.io/badge/Redis-DC382D?style=flat-square&logo=redis&logoColor=white">
+<img alt="Kubernetes" src="https://img.shields.io/badge/Kubernetes-326CE5?style=flat-square&logo=kubernetes&logoColor=white">
+<img alt="Helm" src="https://img.shields.io/badge/Helm-0F1689?style=flat-square&logo=helm&logoColor=white">
+<img alt="license MIT" src="https://img.shields.io/badge/license%20MIT-64748b?style=flat-square"></p>
 
-**[See the last load test](https://csjony.github.io/pulsewire/)**: on every push CI starts the whole stack, sends events through the gRPC API (steady traffic, clients retrying batches with `go run ./cmd/loadgen -replay`, and a burst over the rate limit), checks in ClickHouse that every accepted event was stored exactly once, and publishes where each event went, the answers second by second, the query API's results, Prometheus rates and the Grafana dashboard.
+</div>
 
-| Where every event went | Second by second |
-|---|---|
-| [![The load test summary and pipeline counts](https://csjony.github.io/pulsewire/shots/overview.png)](https://csjony.github.io/pulsewire/) | [![Accepted, duplicate and refused answers per second](https://csjony.github.io/pulsewire/shots/timeline.png)](https://csjony.github.io/pulsewire/#timeline) |
+> Portfolio project, built with AI-assisted engineering. I designed it, reviewed every file and can walk through any part of it. Every behaviour described here is covered by the tests in this repo.
 
-[![CI](https://github.com/csjony/pulsewire/actions/workflows/ci.yml/badge.svg)](https://github.com/csjony/pulsewire/actions/workflows/ci.yml)
+![Pulsewire walkthrough: the load test summary, events per second, queries and the Grafana dashboard](docs/walkthrough.gif)
+
+On every push CI starts the whole stack, sends events through the gRPC API (steady traffic, retried batches and a burst over the rate limit), checks in ClickHouse that every accepted event was stored exactly once, and publishes the result.
+
+## For reviewers
+
+**What it shows, in 30 seconds**
+
+- Exactly-once counting built from at-least-once parts: Redis de-duplication, Kafka offsets committed only after ClickHouse has the rows, and a ReplacingMergeTree.
+- Per-tenant rate limits and API keys on a gRPC API defined in Protobuf.
+- ClickHouse materialized views for per-minute analytics.
+- A Helm chart, Prometheus metrics and an end-to-end test of the whole stack.
+
+**Code worth reading**
+
+| File | Why |
+| --- | --- |
+| [`internal/guard/dedup.go`](internal/guard/dedup.go) | De-duplication with Redis SETNX |
+| [`internal/sink/sink.go`](internal/sink/sink.go) | Consume, insert, then commit: at-least-once delivery |
+| [`internal/store/migrations/003_events_per_minute_mv.sql`](internal/store/migrations/003_events_per_minute_mv.sql) | The materialized view behind the analytics |
+| [`proto/pulsewire/v1/ingest.proto`](proto/pulsewire/v1/ingest.proto) | The gRPC API |
+| [`test/e2e/e2e_test.go`](test/e2e/e2e_test.go) | End-to-end test of the whole pipeline |
 
 ## Architecture
 
