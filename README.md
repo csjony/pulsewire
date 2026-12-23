@@ -6,7 +6,11 @@ Pulsewire takes product events (page views, sign-ups, checkouts) from apps and b
 
 > Portfolio project by Md. Jamshedul Hoque, built with AI-assisted engineering. Every behaviour described here is covered by the tests in this repo.
 
-**[See a real load test](https://csjony.github.io/pulsewire/)**: CI starts the whole stack, sends events through the gRPC API (including retried batches, with `go run ./cmd/loadgen -replay`), and publishes the Grafana dashboard and the query API's answers.
+**[See the last load test](https://csjony.github.io/pulsewire/)**: on every push CI starts the whole stack, sends events through the gRPC API (steady traffic, clients retrying batches with `go run ./cmd/loadgen -replay`, and a burst over the rate limit), checks in ClickHouse that every accepted event was stored exactly once, and publishes where each event went, the answers second by second, the query API's results, Prometheus rates and the Grafana dashboard.
+
+| Where every event went | Second by second |
+|---|---|
+| [![The load test summary and pipeline counts](https://csjony.github.io/pulsewire/shots/overview.png)](https://csjony.github.io/pulsewire/) | [![Accepted, duplicate and refused answers per second](https://csjony.github.io/pulsewire/shots/timeline.png)](https://csjony.github.io/pulsewire/#timeline) |
 
 [![CI](https://github.com/csjony/pulsewire/actions/workflows/ci.yml/badge.svg)](https://github.com/csjony/pulsewire/actions/workflows/ci.yml)
 
@@ -81,6 +85,8 @@ docker compose -f deploy/compose.yaml up --build   # Kafka, Redis, ClickHouse, 3
 make loadgen                                       # 20,000 demo events
 open http://localhost:3000                         # Grafana, "Pulsewire overview" dashboard
 ```
+
+`loadgen -report run.jsonl -label steady` appends a JSON summary of each run: what the API answered (accepted, duplicate, refused with the reasons), gRPC call latency percentiles and a per-second timeline. [demo/collect.py](demo/collect.py) adds what ClickHouse stored, the query API's answers and Prometheus series, and fails if any accepted event is missing or stored twice.
 
 ## Deploy to Kubernetes
 
