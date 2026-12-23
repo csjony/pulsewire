@@ -18,14 +18,14 @@ const steadyCalls = runs.filter((r) => r.label === "steady");
 const p95 = steadyCalls.length ? Math.max(...steadyCalls.map((r) => r.latency_ms.p95)) : 0;
 const once = data.stored.rows === data.stored.ids && data.stored.rows === total.accepted;
 
-$("when").textContent = `· ${new Date(data.when).toUTCString().replace(":00 GMT", " UTC").replace(/:\d\d UTC/, " UTC")}`;
+$("when").textContent = `· ${new Date(data.when).toLocaleString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })} UTC`;
 $("headline").innerHTML = [
   [n(total.sent), "events sent over gRPC"],
   [n(total.accepted), "accepted", "ok"],
   [n(total.duplicate), "retries answered as duplicates", "dup"],
   [n(total.rejected), "refused over the rate limit", "rej"],
   [n(data.stored.rows), once ? "stored in ClickHouse, each exactly once ✓" : "stored in ClickHouse (check failed)", once ? "ok" : "bad"],
-  [`${data.queryable_s.toFixed(1)} s`, "from the last event to all of them stored"],
+  [data.queryable_s < 1 ? "< 1 s" : `${data.queryable_s.toFixed(1)} s`, "after the last event, every accepted one was in ClickHouse"],
   [`${p95.toFixed(1)} ms`, "p95 gRPC call, 100 events each"],
 ].map(([b, t, c]) => `<div class="stat ${c || ""}"><b>${esc(b)}</b><span>${esc(t)}</span></div>`).join("");
 
@@ -62,7 +62,7 @@ $("pipeline").innerHTML = boxes.map(([h, b, s, cls, note], i) =>
     else bands.push({ label: r.label, start: off, end });
   }
   const len = seconds.length;
-  const max = Math.max(1, ...seconds.map((s) => (s ? s.accepted + s.duplicate + s.rejected : 0)));
+  const max = Math.max(1, ...Array.from(seconds, (s) => (s ? s.accepted + s.duplicate + s.rejected : 0)));
   const W = 1000, H = 260, L = 48, B = 26, T = 26, R = 8;
   const x = (t) => L + (t / len) * (W - L - R);
   const bw = Math.max(1, (W - L - R) / len - 0.6);
