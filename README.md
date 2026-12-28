@@ -19,7 +19,7 @@
 
 </div>
 
-> Portfolio project, built with AI-assisted engineering.. Every behaviour described here is covered by the tests in this repo.
+> Portfolio project, built with AI-assisted engineering. Every behaviour described here is covered by the tests in this repo.
 
 ![Pulsewire walkthrough: the load test summary, events per second, queries and the Grafana dashboard](docs/walkthrough.gif)
 
