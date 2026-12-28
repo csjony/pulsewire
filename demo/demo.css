@@ -121,3 +121,10 @@ img.shot { width: 100%; border-radius: 8px; border: 1px solid var(--line); displ
 .why li { color: var(--muted); }
 .why li b { color: var(--text); }
 code { font-family: var(--mono); font-size: 12.5px; background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+@media (max-width: 640px) {
+  .pipe { flex-direction: column; overflow: visible; }
+  .pipe .box { flex: none; }
+  .pipe .arrow { transform: rotate(90deg); }
+}
+main, section, .card { min-width: 0; }
+@media (max-width: 640px) { table { display: block; overflow-x: auto; } }
