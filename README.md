@@ -21,7 +21,7 @@
 
 > Portfolio project, built with AI-assisted engineering. Every behaviour described here is covered by the tests in this repo.
 
-![Pulsewire walkthrough: the load test summary, events per second, queries and the Grafana dashboard](docs/walkthrough.gif)
+![Pulsewire walkthrough: a three-minute drill, the moment the database writer is killed, and queries on the stored events](docs/walkthrough.gif)
 
 On every push CI starts the whole stack and runs a three-minute drill: traffic from three customers, one of them retrying batches, one flooding the API, and the only process that writes to ClickHouse killed and restarted midway. It then checks that every accepted event is stored and counted once, and publishes the run as a [replay](https://csjony.github.io/pulsewire/).
 
