@@ -68,6 +68,9 @@ func run() error {
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.FetchMaxWait(time.Second),
+		// A sink that dies without a goodbye gives up its partitions after 10 s, not the
+		// default 45, so its replacement starts catching up sooner.
+		kgo.SessionTimeout(10*time.Second),
 	)
 	if err != nil {
 		return err

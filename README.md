@@ -23,7 +23,7 @@
 
 ![Pulsewire walkthrough: the load test summary, events per second, queries and the Grafana dashboard](docs/walkthrough.gif)
 
-On every push CI starts the whole stack, sends events through the gRPC API (steady traffic, retried batches and a burst over the rate limit), checks in ClickHouse that every accepted event was stored exactly once, and publishes the result.
+On every push CI starts the whole stack and runs a three-minute drill: traffic from three customers, one of them retrying batches, one flooding the API, and the only process that writes to ClickHouse killed and restarted midway. It then checks that every accepted event is stored and counted once, and publishes the run as a [replay](https://csjony.github.io/pulsewire/).
 
 ## For reviewers
 
@@ -116,7 +116,7 @@ make loadgen                                       # 20,000 demo events
 open http://localhost:3000                         # Grafana, "Pulsewire overview" dashboard
 ```
 
-`loadgen -report run.jsonl -label steady` appends a JSON summary of each run: what the API answered (accepted, duplicate, refused with the reasons), gRPC call latency percentiles and a per-second timeline. [demo/collect.py](demo/collect.py) adds what ClickHouse stored, the query API's answers and Prometheus series, and fails if any accepted event is missing or stored twice.
+`loadgen -report run.jsonl -label steady -rate 1200 -for 3m` keeps to a rate and appends a JSON summary: what the API answered (accepted, duplicate, refused with the reasons), gRPC call latency percentiles and a per-second timeline. [demo/drill.py](demo/drill.py) runs the drill on the compose stack: it kills the sink mid-traffic, watches ClickHouse every second, and fails if any accepted event is missing or counted twice.
 
 ## Deploy to Kubernetes
 

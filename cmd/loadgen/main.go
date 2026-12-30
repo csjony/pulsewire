@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -25,7 +26,39 @@ import (
 	"github.com/csjony/pulsewire/internal/auth"
 )
 
-var types = []string{"page.viewed", "page.viewed", "page.viewed", "signup.started", "signup.completed", "checkout.started", "checkout.completed"}
+// mix is how often each kind of event comes up, out of 100: many views, fewer purchases.
+var mix = []struct {
+	name  string
+	share int
+}{
+	{"page.viewed", 62}, {"search.used", 14}, {"signup.started", 8}, {"signup.completed", 4}, {"checkout.started", 8}, {"checkout.completed", 4},
+}
+
+func pickType() string {
+	n := rand.IntN(100)
+	for _, m := range mix {
+		if n -= m.share; n < 0 {
+			return m.name
+		}
+	}
+	return mix[0].name
+}
+
+// age is how long before now an event happened, up to an hour. People come and go, so the
+// hour has busier and quieter spells, at different times for each tenant.
+func age(tenant string) time.Duration {
+	var shift float64
+	for _, c := range tenant {
+		shift += float64(c)
+	}
+	for {
+		s := rand.Float64() * 3600
+		busy := 0.62 + 0.24*math.Sin(s/570+shift) + 0.14*math.Sin(s/210+shift*1.7)
+		if rand.Float64() < busy {
+			return time.Duration(s * float64(time.Second))
+		}
+	}
+}
 
 // Second is what the API answered during one second of a run.
 type Second struct {
@@ -33,11 +66,14 @@ type Second struct {
 	Accepted  int `json:"accepted"`
 	Duplicate int `json:"duplicate"`
 	Rejected  int `json:"rejected"`
+	// P95Ms is the 95th percentile call latency in this second.
+	P95Ms float64 `json:"p95_ms"`
 }
 
 // Report sums up one run.
 type Report struct {
 	Label      string             `json:"label"`
+	Tenant     string             `json:"tenant"`
 	Started    time.Time          `json:"started"`
 	DurationMs int64              `json:"duration_ms"`
 	Sent       int                `json:"sent"`
@@ -54,6 +90,7 @@ type run struct {
 	start   time.Time
 	rep     *Report
 	latency []time.Duration
+	second  []time.Duration // calls in the current second
 }
 
 func main() {
@@ -62,10 +99,15 @@ func main() {
 	tenant := flag.String("tenant", "demo", "tenant id")
 	total := flag.Int("n", 5000, "events to send")
 	batch := flag.Int("batch", 100, "events per call")
+	rate := flag.Int("rate", 0, "events per second to keep to (0 sends as fast as the API answers)")
+	length := flag.Duration("for", 0, "how long to send at -rate; overrides -n")
 	replay := flag.Int("replay", 0, "batches to send a second time at the end, as a client retry would")
 	label := flag.String("label", "", "name of this run in the report")
 	reportPath := flag.String("report", "", "append a JSON summary of the run to this file")
 	flag.Parse()
+	if *length > 0 && *rate > 0 {
+		*total = int(length.Seconds() * float64(*rate))
+	}
 
 	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -75,7 +117,7 @@ func main() {
 	client := pulsewirev1.NewIngestServiceClient(conn)
 	ctx := metadata.AppendToOutgoingContext(context.Background(), auth.Header, *key)
 
-	r := &run{start: time.Now(), rep: &Report{Label: *label, Reasons: map[string]int{}}}
+	r := &run{start: time.Now(), rep: &Report{Label: *label, Tenant: *tenant, Reasons: map[string]int{}}}
 	r.rep.Started = r.start.UTC()
 	var kept [][]*pulsewirev1.Event
 	for sent := 0; sent < *total; sent += *batch {
@@ -85,13 +127,17 @@ func main() {
 			events[i] = &pulsewirev1.Event{
 				Id:         fmt.Sprintf("lg_%d_%d", r.start.UnixNano(), sent+i),
 				TenantId:   *tenant,
-				Type:       types[rand.IntN(len(types))],
-				OccurredAt: timestamppb.New(time.Now().Add(-time.Duration(rand.IntN(3600)) * time.Second)),
+				Type:       pickType(),
+				OccurredAt: timestamppb.New(time.Now().Add(-age(*tenant))),
 				Attributes: map[string]string{"plan": []string{"free", "pro", "team"}[rand.IntN(3)]},
 			}
 		}
 		if len(kept) < *replay {
 			kept = append(kept, events)
+		}
+		if *rate > 0 {
+			// Keep to the rate: each batch has its time slot, counted from the start.
+			time.Sleep(time.Until(r.start.Add(time.Duration(float64(sent) / float64(*rate) * float64(time.Second)))))
 		}
 		r.publish(ctx, client, events)
 	}
@@ -119,15 +165,19 @@ func (r *run) publish(ctx context.Context, client pulsewirev1.IngestServiceClien
 	if err != nil {
 		log.Fatalf("publish: %v", err)
 	}
-	r.latency = append(r.latency, time.Since(began))
+	took := time.Since(began)
+	r.latency = append(r.latency, took)
 	r.rep.Calls++
 	r.rep.Sent += len(events)
 
 	sec := int(time.Since(r.start) / time.Second)
 	for len(r.rep.Timeline) <= sec {
 		r.rep.Timeline = append(r.rep.Timeline, Second{T: len(r.rep.Timeline)})
+		r.second = r.second[:0]
 	}
 	bucket := &r.rep.Timeline[sec]
+	r.second = append(r.second, took)
+	bucket.P95Ms = percentiles(r.second)["p95"]
 	for _, res := range resp.GetResults() {
 		switch res.GetStatus() {
 		case pulsewirev1.Status_STATUS_ACCEPTED:

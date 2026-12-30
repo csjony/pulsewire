@@ -1,0 +1,9 @@
+# The demo's three customers and their limit, on top of deploy/compose.yaml. The keys are
+# "greenleaf-key", "northpost-key" and "ridekit-key", only for this local run.
+x-demo: &demo
+  PULSEWIRE_API_KEYS: greenleaf=c0850cc1ba6ae0f8e8a3fca5820d3f31d8f8200c3975426652872ceeea4c5dc6,northpost=7089f20ac285f8f3c30c0349836c309743bce812257eb3e4572859bd8ab1d468,ridekit=20785bf04f54109e88e41a2ab09fec64eed24805920666339023e2a5676aa169
+  PULSEWIRE_RATE_PER_SECOND: "2000"
+  PULSEWIRE_RATE_BURST: "4000"
+services:
+  ingest: { environment: *demo }
+  query: { environment: *demo }
