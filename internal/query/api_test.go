@@ -94,3 +94,14 @@ func TestStoreErrorIsBadGateway(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
+
+func TestTheWindowCoversWholeMinutesAndSaysSo(t *testing.T) {
+	rec := get(newAPI(t, &fakeReader{}), "/v1/counts?from=2026-12-01T10:00:30Z&to=2026-12-01T11:10:30Z", "key-acme")
+	var body struct{ From, To time.Time }
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := body.From.Format("15:04:05") + " " + body.To.Format("15:04:05"); got != "10:00:00 11:11:00" {
+		t.Fatalf("window = %s", got)
+	}
+}

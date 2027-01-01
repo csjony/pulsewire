@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 )
 
 func TestParseKeysAndLookup(t *testing.T) {
@@ -24,10 +25,40 @@ func TestParseKeysAndLookup(t *testing.T) {
 }
 
 func TestParseKeysErrors(t *testing.T) {
-	for _, spec := range []string{"", "acme", "acme=zz", "acme=abcd"} {
+	for _, spec := range []string{"", "acme", "acme=zz", "acme=abcd", "=" + HashKey("a"), "acme=" + HashKey("same") + ",globex=" + HashKey("same")} {
 		if _, err := ParseKeys(spec); err == nil {
 			t.Errorf("%q: want error", spec)
 		}
+	}
+}
+
+func TestATenantCanHaveTwoKeysWhileOneIsReplaced(t *testing.T) {
+	keys, err := ParseKeys("acme=" + HashKey("old") + ",acme=" + HashKey("new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"old", "new"} {
+		if tenant, ok := keys.Tenant(raw); !ok || tenant != "acme" {
+			t.Errorf("%s: got %q %v", raw, tenant, ok)
+		}
+	}
+}
+
+func TestStrangersAreTurnedAwayBeforeTheirMessageIsRead(t *testing.T) {
+	keys, _ := ParseKeys("acme=" + HashKey("secret-a"))
+	call := func(method string, md metadata.MD) error {
+		_, err := keys.TapHandle(context.Background(), &tap.Info{FullMethodName: method, Header: md})
+		return err
+	}
+	const publish = "/pulsewire.v1.IngestService/Publish"
+	if err := call(publish, nil); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("no key: %v", err)
+	}
+	if err := call(publish, metadata.Pairs(Header, "secret-a")); err != nil {
+		t.Errorf("good key: %v", err)
+	}
+	if err := call("/grpc.health.v1.Health/Check", nil); err != nil {
+		t.Errorf("health check: %v", err)
 	}
 }
 

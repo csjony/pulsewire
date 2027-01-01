@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -23,6 +24,7 @@ import (
 	pulsewirev1 "github.com/csjony/pulsewire/gen/pulsewire/v1"
 	"github.com/csjony/pulsewire/internal/auth"
 	"github.com/csjony/pulsewire/internal/config"
+	"github.com/csjony/pulsewire/internal/event"
 	"github.com/csjony/pulsewire/internal/guard"
 	"github.com/csjony/pulsewire/internal/ingest"
 	"github.com/csjony/pulsewire/internal/queue"
@@ -58,6 +60,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if burst < event.MaxBatch {
+		// A full batch would be refused forever, with a promise that it will fit later.
+		return fmt.Errorf("PULSEWIRE_RATE_BURST is %d; it must be at least %d, the largest batch", burst, event.MaxBatch)
+	}
 	window, err := config.Duration("PULSEWIRE_DEDUP_WINDOW", 24*time.Hour)
 	if err != nil {
 		return err
@@ -80,6 +86,7 @@ func run() error {
 		kgo.SeedBrokers(common.KafkaBrokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerLinger(5*time.Millisecond),
+		kgo.RecordDeliveryTimeout(ingest.WriteTimeout),
 		kgo.ProducerBatchCompression(kgo.ZstdCompression(), kgo.Lz4Compression()),
 	)
 	if err != nil {
@@ -91,7 +98,7 @@ func run() error {
 	srv := &ingest.Server{
 		Topic:    common.EventsTopic,
 		Limiter:  limiter,
-		Dedup:    guard.NewDeduper(rdb, window),
+		Dedup:    guard.NewDeduper(rdb, window, 3*ingest.WriteTimeout),
 		Producer: queue.KafkaProducer{Client: kafka},
 		Metrics:  ingest.NewMetrics(reg),
 		Now:      time.Now,
@@ -99,6 +106,8 @@ func run() error {
 
 	gs := grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
+		// Refuse strangers before reading their message, which may be up to 20 MB.
+		grpc.InTapHandle(keys.TapHandle),
 		grpc.UnaryInterceptor(keys.UnaryInterceptor()),
 		grpc.MaxRecvMsgSize(20<<20),
 	)

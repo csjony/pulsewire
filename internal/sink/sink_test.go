@@ -3,6 +3,7 @@ package sink
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	pulsewirev1 "github.com/csjony/pulsewire/gen/pulsewire/v1"
 	"github.com/csjony/pulsewire/internal/queue"
+	"github.com/csjony/pulsewire/internal/store"
 )
 
 type fakeClient struct {
@@ -20,6 +22,7 @@ type fakeClient struct {
 	batches   [][]*kgo.Record
 	committed []*kgo.Record
 	produced  []*kgo.Record
+	dlqDown   int // dead-letter writes that fail first
 	cancel    context.CancelFunc
 }
 
@@ -47,8 +50,15 @@ func (f *fakeClient) AllowRebalance() {}
 func (f *fakeClient) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.produced = append(f.produced, rs...)
 	out := make(kgo.ProduceResults, len(rs))
+	if f.dlqDown > 0 {
+		f.dlqDown--
+		for i, r := range rs {
+			out[i] = kgo.ProduceResult{Record: r, Err: errors.New("broker down")}
+		}
+		return out
+	}
+	f.produced = append(f.produced, rs...)
 	for i, r := range rs {
 		out[i] = kgo.ProduceResult{Record: r}
 	}
@@ -57,6 +67,7 @@ func (f *fakeClient) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.Produ
 
 type fakeWriter struct {
 	failures int
+	refuse   string // the id of an event the table can't hold
 	inserted []*pulsewirev1.Event
 }
 
@@ -64,6 +75,11 @@ func (w *fakeWriter) Insert(_ context.Context, events []*pulsewirev1.Event, _ ti
 	if w.failures > 0 {
 		w.failures--
 		return errors.New("clickhouse down")
+	}
+	for i, ev := range events {
+		if ev.GetId() == w.refuse {
+			return &store.RowError{Index: i, Err: errors.New("does not fit")}
+		}
 	}
 	w.inserted = append(w.inserted, events...)
 	return nil
@@ -136,5 +152,31 @@ func TestSinkSendsUndecodableRecordsToDLQ(t *testing.T) {
 	}
 	if len(c.committed) != 2 {
 		t.Fatalf("committed %d, want both records", len(c.committed))
+	}
+}
+
+// One event ClickHouse can't hold must not stop the others, now or on a replay.
+func TestSinkStoresTheRestOfABatch(t *testing.T) {
+	old, err := queue.Record(context.Background(), "events", &pulsewirev1.Event{
+		Id: "evt_00000003", TenantId: "acme", Type: "page.viewed", OccurredAt: timestamppb.New(time.Date(1970, 1, 2, 0, 0, 0, 0, time.UTC)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &fakeClient{dlqDown: 2, batches: [][]*kgo.Record{{record(t, "evt_00000001"), record(t, "evt_00000002"), old, record(t, "evt_00000004")}}}
+	w := &fakeWriter{refuse: "evt_00000002"}
+	run(t, c, w)
+	var ids []string
+	for _, ev := range w.inserted {
+		ids = append(ids, ev.GetId())
+	}
+	if !slices.Equal(ids, []string{"evt_00000001", "evt_00000004"}) {
+		t.Errorf("stored %v", ids)
+	}
+	if len(c.produced) != 2 {
+		t.Errorf("%d dead letters, want 2", len(c.produced))
+	}
+	if len(c.committed) != 4 {
+		t.Errorf("committed %d of 4", len(c.committed))
 	}
 }

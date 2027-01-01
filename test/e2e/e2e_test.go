@@ -10,6 +10,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -37,6 +38,23 @@ func env(t *testing.T, key, def string) string {
 		return v
 	}
 	return def
+}
+
+// diesBeforeAnswering claims ids and is never heard of again, like a process
+// that is killed while it writes.
+type diesBeforeAnswering struct{ *guard.Deduper }
+
+func (diesBeforeAnswering) Confirm(context.Context, string, []string) error         { return nil }
+func (diesBeforeAnswering) Release(context.Context, string, string, []string) error { return nil }
+
+type brokenProducer struct{}
+
+func (brokenProducer) Produce(_ context.Context, records []*kgo.Record) []error {
+	errs := make([]error, len(records))
+	for i := range errs {
+		errs[i] = errors.New("killed")
+	}
+	return errs
 }
 
 func TestPipelineEndToEnd(t *testing.T) {
@@ -86,7 +104,7 @@ func TestPipelineEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := &ingest.Server{
-		Topic: topic, Limiter: limiter, Dedup: guard.NewDeduper(rdb, time.Hour),
+		Topic: topic, Limiter: limiter, Dedup: guard.NewDeduper(rdb, time.Hour, 30*time.Second),
 		Producer: queue.KafkaProducer{Client: producer},
 		Metrics:  ingest.NewMetrics(prometheus.NewRegistry()), Now: time.Now,
 	}
@@ -146,12 +164,35 @@ func TestPipelineEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Two ingest processes die half way: one before its event reaches Kafka, one right
+	// after. Both clients got no answer and retry. Nothing is lost, and nothing is
+	// counted twice, even though neither event says when it happened.
+	dying := *srv
+	dying.Dedup = diesBeforeAnswering{guard.NewDeduper(rdb, time.Hour, time.Second)}
+	crash := func(id string) *pulsewirev1.PublishRequest {
+		return &pulsewirev1.PublishRequest{Event: &pulsewirev1.Event{Id: id + run[len(run)-6:], TenantId: tenant, Type: "crash.tested"}}
+	}
+	if _, err := dying.Publish(callCtx, crash("evt_after_")); err != nil {
+		t.Fatal(err)
+	}
+	dying.Producer = brokenProducer{}
+	if _, err := dying.Publish(callCtx, crash("evt_before_")); err == nil {
+		t.Fatal("published through a broken producer")
+	}
+	time.Sleep(1100 * time.Millisecond) // the dead processes' holds end
+	for _, id := range []string{"evt_after_", "evt_before_"} {
+		resp, err := srv.Publish(callCtx, crash(id))
+		if err != nil || resp.GetResult().GetStatus() != pulsewirev1.Status_STATUS_ACCEPTED {
+			t.Fatalf("retry of %s: %v %v", id, resp, err)
+		}
+	}
+
 	// A broken record must go to the dead-letter topic, not block the partition.
 	if err := producer.ProduceSync(ctx, &kgo.Record{Topic: topic, Key: []byte(tenant), Value: []byte("\xff not an event")}).FirstErr(); err != nil {
 		t.Fatal(err)
 	}
 
-	from, to := base.Add(-time.Minute), base.Add(15*time.Minute)
+	from, to := base.Add(-time.Minute), base.Add(10*time.Minute)
 	total := func() uint64 {
 		buckets, err := st.Counts(ctx, tenant, "", from, to, time.Hour)
 		if err != nil {
@@ -169,6 +210,25 @@ func TestPipelineEndToEnd(t *testing.T) {
 	}
 	if got := total(); got != 50 {
 		t.Fatalf("stored %d unique events, want 50", got)
+	}
+
+	crashed := func() uint64 {
+		// Minute buckets: a copy with another time would show up as a second count.
+		buckets, err := st.Counts(ctx, tenant, "crash.tested", time.Now().Add(-time.Hour), time.Now().Add(time.Hour), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n uint64
+		for _, b := range buckets {
+			n += b.Count
+		}
+		return n
+	}
+	for crashed() < 2 && time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+	}
+	if got := crashed(); got != 2 {
+		t.Fatalf("events from the crashed processes counted %d times, want 2", got)
 	}
 
 	types, err := st.TopTypes(ctx, tenant, from, to, 10)

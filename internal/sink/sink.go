@@ -8,7 +8,10 @@ package sink
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,6 +22,7 @@ import (
 
 	pulsewirev1 "github.com/csjony/pulsewire/gen/pulsewire/v1"
 	"github.com/csjony/pulsewire/internal/queue"
+	"github.com/csjony/pulsewire/internal/store"
 )
 
 // Writer stores decoded events.
@@ -114,59 +118,50 @@ func (s *Sink) handle(ctx context.Context, records []*kgo.Record) error {
 		trace.WithAttributes(attribute.Int("messaging.batch.message_count", len(records))))
 	defer span.End()
 
+	now := s.Now().UTC()
 	events := make([]*pulsewirev1.Event, 0, len(records))
-	var dead []*kgo.Record
+	from := make([]*kgo.Record, 0, len(records)) // the record each event came from
 	for _, r := range records {
 		ev, err := queue.Decode(r)
+		if err == nil {
+			err = storable(ev, now)
+		}
 		if err != nil {
-			slog.WarnContext(ctx, "sending record to dead-letter topic", "err", err)
-			dead = append(dead, deadLetter(s.DLQTopic, r, err))
+			if !s.bury(ctx, r, err) {
+				return nil // shutting down; the batch is read again
+			}
 			continue
 		}
-		events = append(events, ev)
+		events, from = append(events, ev), append(from, r)
 	}
 
-	if len(dead) > 0 {
-		if err := s.Client.ProduceSync(ctx, dead...).FirstErr(); err != nil {
-			// Without the DLQ write we must not commit past the bad record.
-			return s.retry(ctx, func() error { return s.Client.ProduceSync(ctx, dead...).FirstErr() }, records, events)
-		}
-		s.Metrics.Records.WithLabelValues("dead_letter").Add(float64(len(dead)))
-	}
-	return s.retry(ctx, nil, records, events)
-}
-
-// retry inserts events (after redoing pre, if given) until it succeeds or ctx
-// ends, then commits the offsets.
-func (s *Sink) retry(ctx context.Context, pre func() error, records []*kgo.Record, events []*pulsewirev1.Event) error {
-	wait := s.Backoff
-	if wait <= 0 {
-		wait = 500 * time.Millisecond
-	}
+	// Insert until it works: ClickHouse being down is waited out, and an event it
+	// can't hold goes to the dead-letter topic so that the rest can be stored.
 	for {
-		err := error(nil)
-		if pre != nil {
-			err = pre()
-			if err == nil {
-				pre = nil
-			}
-		}
-		if err == nil {
+		var bad *store.RowError
+		ok := s.until(ctx, "insert", func() error {
+			bad = nil
 			start := time.Now()
-			err = s.Writer.Insert(ctx, events, s.Now().UTC())
+			err := s.Writer.Insert(ctx, events, now)
 			s.Metrics.InsertTime.Observe(time.Since(start).Seconds())
+			if errors.As(err, &bad) {
+				return nil
+			}
+			if err != nil {
+				s.Metrics.InsertErrors.Inc()
+			}
+			return err
+		})
+		if !ok {
+			return nil
 		}
-		if err == nil {
+		if bad == nil {
 			break
 		}
-		s.Metrics.InsertErrors.Inc()
-		slog.ErrorContext(ctx, "insert failed, retrying", "err", err, "wait", wait)
-		select {
-		case <-ctx.Done():
+		if !s.bury(ctx, from[bad.Index], bad.Err) {
 			return nil
-		case <-time.After(wait):
 		}
-		wait = min(wait*2, 30*time.Second)
+		events, from = slices.Delete(events, bad.Index, bad.Index+1), slices.Delete(from, bad.Index, bad.Index+1)
 	}
 	s.Metrics.Records.WithLabelValues("stored").Add(float64(len(events)))
 	if err := s.Client.CommitRecords(ctx, records...); err != nil && ctx.Err() == nil {
@@ -174,6 +169,55 @@ func (s *Sink) retry(ctx context.Context, pre func() error, records []*kgo.Recor
 		slog.ErrorContext(ctx, "commit failed", "err", err)
 	}
 	return nil
+}
+
+// storable refuses events that could only have been written to the topic by
+// something other than ingest. A batch spread over hundreds of months would be
+// more partitions than ClickHouse takes in one insert, and would block forever.
+func storable(ev *pulsewirev1.Event, now time.Time) error {
+	at := ev.GetOccurredAt()
+	if err := at.CheckValid(); err != nil {
+		return fmt.Errorf("occurred_at: %w", err)
+	}
+	if t := at.AsTime(); t.Before(now.AddDate(0, 0, -400)) || t.After(now.AddDate(0, 0, 1)) {
+		return fmt.Errorf("occurred_at %s is outside the time events are kept for", t.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// bury writes a record to the dead-letter topic, however long that takes: its
+// offset must not be committed before. It returns false when ctx ends first.
+func (s *Sink) bury(ctx context.Context, r *kgo.Record, cause error) bool {
+	slog.WarnContext(ctx, "sending record to dead-letter topic", "partition", r.Partition, "offset", r.Offset, "err", cause)
+	ok := s.until(ctx, "dead letter", func() error {
+		return s.Client.ProduceSync(ctx, deadLetter(s.DLQTopic, r, cause)).FirstErr()
+	})
+	if ok {
+		s.Metrics.Records.WithLabelValues("dead_letter").Inc()
+	}
+	return ok
+}
+
+// until repeats f with growing pauses until it succeeds. It returns false when
+// ctx ends first.
+func (s *Sink) until(ctx context.Context, what string, f func() error) bool {
+	wait := s.Backoff
+	if wait <= 0 {
+		wait = 500 * time.Millisecond
+	}
+	for {
+		err := f()
+		if err == nil {
+			return true
+		}
+		slog.ErrorContext(ctx, what+" failed, retrying", "err", err, "wait", wait)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 30*time.Second)
+	}
 }
 
 func deadLetter(topic string, r *kgo.Record, cause error) *kgo.Record {

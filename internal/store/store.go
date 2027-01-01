@@ -74,7 +74,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return nil
 }
 
-// Insert writes a batch of events in one block.
+// RowError says which event of a batch ClickHouse's types can't hold. Trying
+// the same batch again can't help; storing it without that event can.
+type RowError struct {
+	Index int
+	Err   error
+}
+
+func (e *RowError) Error() string { return fmt.Sprintf("event %d: %v", e.Index, e.Err) }
+func (e *RowError) Unwrap() error { return e.Err }
+
+// Insert writes a batch of events in one block. An event that can't be stored
+// is reported as a *RowError, and nothing is written.
 func (s *Store) Insert(ctx context.Context, events []*pulsewirev1.Event, receivedAt time.Time) error {
 	if len(events) == 0 {
 		return nil
@@ -83,7 +94,7 @@ func (s *Store) Insert(ctx context.Context, events []*pulsewirev1.Event, receive
 	if err != nil {
 		return err
 	}
-	for _, ev := range events {
+	for i, ev := range events {
 		attrs := ev.GetAttributes()
 		if attrs == nil {
 			attrs = map[string]string{}
@@ -91,7 +102,7 @@ func (s *Store) Insert(ctx context.Context, events []*pulsewirev1.Event, receive
 		if err := batch.Append(ev.GetId(), ev.GetTenantId(), ev.GetType(), ev.GetOccurredAt().AsTime(),
 			receivedAt, attrs, string(ev.GetPayload())); err != nil {
 			_ = batch.Abort()
-			return err
+			return &RowError{Index: i, Err: err}
 		}
 	}
 	return batch.Send()

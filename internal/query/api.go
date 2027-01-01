@@ -72,6 +72,14 @@ func (a *API) window(r *http.Request) (time.Time, time.Time, string) {
 	if to.Sub(from) > MaxRange {
 		return from, to, "range is longer than 31 days"
 	}
+	// Counts are kept per minute, so the window covers whole minutes, and the
+	// answer says which.
+	from = from.UTC().Truncate(time.Minute)
+	if t := to.UTC().Truncate(time.Minute); t.Equal(to) {
+		to = t
+	} else {
+		to = t.Add(time.Minute)
+	}
 	return from, to, ""
 }
 

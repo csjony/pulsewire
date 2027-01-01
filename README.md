@@ -29,7 +29,7 @@ On every push CI starts the whole stack and runs a three-minute drill: traffic f
 
 **What it shows, in 30 seconds**
 
-- Exactly-once counting built from at-least-once parts: Redis de-duplication, Kafka offsets committed only after ClickHouse has the rows, and a ReplacingMergeTree.
+- Exactly-once counting built from at-least-once parts: Redis de-duplication that survives a process dying mid-write, Kafka offsets committed only after ClickHouse has the rows, and a ReplacingMergeTree.
 - Per-tenant rate limits and API keys on a gRPC API defined in Protobuf.
 - ClickHouse materialized views for per-minute analytics.
 - A Helm chart, Prometheus metrics and an end-to-end test of the whole stack.
@@ -38,7 +38,7 @@ On every push CI starts the whole stack and runs a three-minute drill: traffic f
 
 | File | Why |
 | --- | --- |
-| [`internal/guard/dedup.go`](internal/guard/dedup.go) | De-duplication with Redis SETNX |
+| [`internal/guard/dedup.go`](internal/guard/dedup.go) | Why an id is held while its event is written and marked as stored only afterwards |
 | [`internal/sink/sink.go`](internal/sink/sink.go) | Consume, insert, then commit: at-least-once delivery |
 | [`internal/store/migrations/003_events_per_minute_mv.sql`](internal/store/migrations/003_events_per_minute_mv.sql) | The materialized view behind the analytics |
 | [`proto/pulsewire/v1/ingest.proto`](proto/pulsewire/v1/ingest.proto) | The gRPC API |
@@ -70,12 +70,13 @@ flowchart LR
 
 | Promise | How |
 |---|---|
-| A client retry never double-counts | Event ids are claimed in Redis (`SET NX` with a 24 h window) before producing. A duplicate gets `STATUS_DUPLICATE`, not an error. |
+| A client retry never double-counts | Event ids are held in Redis while the event is written, and marked as stored for 24 h once Kafka has it. A duplicate gets `STATUS_DUPLICATE`, not an error, and only ever for an event that is stored. |
 | An acknowledged event is not lost | `ingest` answers only after Kafka acknowledges with `acks=all`. If Kafka fails, the id is released so the client can retry. |
+| An event whose answer got lost is not lost either | The write runs to its end when the caller hangs up. If the process is killed, its hold on the id ends after 30 s and the retry is accepted. Should both copies reach Kafka, the second takes the first one's timestamp, so they are the same row. The e2e test kills a writer before and after Kafka has the event. |
 | A sink crash does not double-count | Offsets are committed only after ClickHouse has the batch. Replayed rows collapse in a `ReplacingMergeTree`, and counts use `uniqExact(event_id)`. The e2e test replays a full batch to prove it. |
-| One bad record never blocks a partition | Undecodable records go to a DLQ topic with the reason in a `dlq-error` header, then the batch continues. |
+| One bad record never blocks a partition | Records that can't be decoded, or that ClickHouse can't hold, go to a DLQ topic with the reason in a `dlq-error` header, and the rest of the batch is stored. |
 | One noisy tenant cannot starve the rest | A Redis token bucket per tenant (Lua script, Redis clock, atomic across replicas). A batch takes all its tokens at once. Refusals carry `retry_after_ms`. |
-| Tenants only see their own data | API keys map to a tenant, stored only as SHA-256 hashes and compared in constant time. An event whose `tenant_id` differs from the key's tenant is refused. |
+| Tenants only see their own data | API keys map to a tenant, stored only as SHA-256 hashes and compared in constant time. A tenant can have two keys while one is replaced. Calls without a known key are refused before their message is read. An event whose `tenant_id` differs from the key's tenant is refused. |
 | Shutdown loses nothing in flight | gRPC graceful stop, Kubernetes readiness on `/readyz`, and the sink leaves its consumer group cleanly. |
 
 ## API
@@ -97,7 +98,7 @@ grpcurl -plaintext -H 'x-api-key: demo-key' -d '{
 | `InvalidArgument` | Validation failed (id, type, timestamps, attribute and payload limits). |
 | `PermissionDenied` | `tenant_id` is not the key's tenant. |
 | `ResourceExhausted` | Over the tenant's rate limit; the message says when to retry. |
-| `Unavailable` | Redis or Kafka is down; safe to retry with the same id. |
+| `Unavailable` | Redis or Kafka is down, or another request is writing this id right now; safe to retry with the same id. |
 
 `PublishBatch` takes up to 500 events and returns one result per event, so a bad event never fails the batch.
 
@@ -107,6 +108,8 @@ Query API:
 curl -H 'x-api-key: demo-key' 'localhost:8081/v1/counts?type=checkout.completed&interval=5m&from=2026-12-21T00:00:00Z'
 curl -H 'x-api-key: demo-key' 'localhost:8081/v1/top-types?limit=5'
 ```
+
+Counts are kept per minute, so a window is widened to whole minutes; the answer carries the `from` and `to` it used.
 
 ## Run it locally
 
@@ -141,8 +144,8 @@ The chart deploys the three services with an HPA and PodDisruptionBudget for `in
 | Layer | What runs | Command |
 |---|---|---|
 | Unit | Validation rules, auth interceptor, every ingest outcome over a real gRPC connection (bufconn), sink retry/commit/DLQ order, query API errors | `go test -race ./...` |
-| Redis | Token bucket burst and refill, per-tenant overrides, dedup claim and release | `PULSEWIRE_TEST_REDIS=localhost:6379 go test ./internal/guard/` |
-| End to end | Publish through `ingest` into real Kafka, sink into real ClickHouse, check counts, top types, per-minute buckets, duplicates, replay safety and the DLQ | `make up && make test-integration` |
+| Redis | Token bucket burst and refill, per-tenant overrides, dedup hold, take-over after a crash, and release by the owner only | `PULSEWIRE_TEST_REDIS=localhost:6379 go test ./internal/guard/` |
+| End to end | Publish through `ingest` into real Kafka, sink into real ClickHouse, check counts, top types, per-minute buckets, duplicates, writers killed half way, replay safety and the DLQ | `make up && make test-integration` |
 | Deploy | `helm lint --strict`, rendered manifests validated with `kubeconform`, Docker image build, compose config | CI |
 
 CI also runs `staticcheck`, `buf lint` and checks that generated protobuf code is up to date.
@@ -153,7 +156,7 @@ CI also runs `staticcheck`, `buf lint` and checks that generated protobuf code i
 |---|---|---|
 | `PULSEWIRE_KAFKA_BROKERS` | `localhost:9092` | all |
 | `PULSEWIRE_EVENTS_TOPIC` / `PULSEWIRE_DLQ_TOPIC` | `pulsewire.events.v1` / `…dlq` | all |
-| `PULSEWIRE_API_KEYS` | required | ingest, query |
+| `PULSEWIRE_API_KEYS` (`tenant=sha256hex,…`) | required | ingest, query |
 | `PULSEWIRE_REDIS_ADDR` | `localhost:6379` | ingest |
 | `PULSEWIRE_RATE_PER_SECOND` / `PULSEWIRE_RATE_BURST` | `200` / `1000` | ingest |
 | `PULSEWIRE_DEDUP_WINDOW` | `24h` | ingest |
@@ -161,6 +164,10 @@ CI also runs `staticcheck`, `buf lint` and checks that generated protobuf code i
 | `PULSEWIRE_SINK_MAX_BATCH` | `5000` | sink |
 | `PULSEWIRE_CREATE_TOPICS` / `PULSEWIRE_TOPIC_PARTITIONS` | `true` / `6` | sink |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (tracing off) | all |
+
+## Not included
+
+TLS: the services speak plain gRPC and HTTP inside the cluster, so put TLS at the ingress or the service mesh before an API key crosses a network you don't trust. Kafka, Redis and ClickHouse connections use no TLS or SASL either. One tenant's events share a Kafka partition (the key is the tenant), so a single tenant is limited to what one partition can take.
 
 ## Project layout
 

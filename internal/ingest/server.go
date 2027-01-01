@@ -11,10 +11,12 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pulsewirev1 "github.com/csjony/pulsewire/gen/pulsewire/v1"
 	"github.com/csjony/pulsewire/internal/auth"
 	"github.com/csjony/pulsewire/internal/event"
+	"github.com/csjony/pulsewire/internal/guard"
 	"github.com/csjony/pulsewire/internal/queue"
 )
 
@@ -23,11 +25,17 @@ type Limiter interface {
 	Allow(ctx context.Context, tenant string, n int) (bool, time.Duration, error)
 }
 
-// Dedup tracks event ids that were already accepted.
+// Dedup tracks event ids: held while an event is being written, stored once it is.
 type Dedup interface {
-	Claim(ctx context.Context, tenant, id string) (bool, error)
-	Release(ctx context.Context, tenant, id string) error
+	Claim(ctx context.Context, tenant, token string, ids []string, now time.Time) ([]guard.Claim, error)
+	Confirm(ctx context.Context, tenant string, ids []string) error
+	Release(ctx context.Context, tenant, token string, ids []string) error
 }
+
+// WriteTimeout bounds queueing a batch and noting the outcome. It runs to its
+// end even when the caller hangs up, because a caller that gave up waiting will
+// retry and must then get the true answer.
+const WriteTimeout = 10 * time.Second
 
 // Metrics counts outcomes; register it once per process.
 type Metrics struct {
@@ -125,11 +133,13 @@ func (s *Server) process(ctx context.Context, events []*pulsewirev1.Event) ([]ou
 	now := s.Now().UTC()
 	outs := make([]outcome, len(events))
 	var valid []int
+	untimed := make([]bool, len(events))
 
 	// 1. Validate and check that every event belongs to the caller's tenant.
 	for i, ev := range events {
 		res := &pulsewirev1.PublishResult{Id: ev.GetId()}
 		outs[i] = outcome{result: res}
+		untimed[i] = ev.GetOccurredAt() == nil
 		if err := event.Normalize(ev, now); err != nil {
 			s.reject(&outs[i], rejectInvalid, err.Error())
 			continue
@@ -159,51 +169,97 @@ func (s *Server) process(ctx context.Context, events []*pulsewirev1.Event) ([]ou
 		return outs, nil
 	}
 
-	// 3. Claim ids; anything already claimed is a duplicate (also within this batch).
-	var toSend []int
+	// 3. Claim ids. From here on the work is finished even if the caller leaves.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), WriteTimeout)
+	defer cancel()
+	first := map[string]int{} // id -> the event in this batch that stands for it
+	var ask []int
+	var ids []string
 	for _, i := range valid {
-		ev := events[i]
-		fresh, err := s.Dedup.Claim(ctx, tenant, ev.GetId())
-		if err != nil {
-			s.releaseAll(ctx, tenant, events, toSend)
-			slog.ErrorContext(ctx, "dedup store unavailable", "err", err)
-			return nil, status.Error(codes.Unavailable, "dedup store unavailable, retry shortly")
+		id := events[i].GetId()
+		if _, seen := first[id]; !seen {
+			first[id] = i
+			ask = append(ask, i)
+			ids = append(ids, id)
 		}
-		if !fresh {
-			outs[i].result.Status = pulsewirev1.Status_STATUS_DUPLICATE
-			s.Metrics.Events.WithLabelValues("duplicate").Inc()
-			continue
-		}
-		toSend = append(toSend, i)
 	}
-	if len(toSend) == 0 {
-		return outs, nil
+	token := guard.NewToken()
+	claims, err := s.Dedup.Claim(ctx, tenant, token, ids, now)
+	if err != nil {
+		slog.ErrorContext(ctx, "dedup store unavailable", "err", err)
+		s.release(ctx, tenant, token, ids) // some may have been claimed
+		return nil, status.Error(codes.Unavailable, "dedup store unavailable, retry shortly")
 	}
 
-	// 4. Produce and only then acknowledge. Failed records release their id.
-	records := make([]*kgo.Record, len(toSend))
-	for j, i := range toSend {
-		r, err := queue.Record(ctx, s.Topic, events[i])
-		if err != nil {
-			s.releaseAll(ctx, tenant, events, toSend)
-			return nil, status.Error(codes.Internal, fmt.Sprintf("encode event: %v", err))
-		}
-		records[j] = r
-	}
-	errs := s.Producer.Produce(ctx, records)
-	for j, i := range toSend {
-		if errs[j] != nil {
-			slog.ErrorContext(ctx, "produce failed", "event_id", events[i].GetId(), "err", errs[j])
-			if err := s.Dedup.Release(ctx, tenant, events[i].GetId()); err != nil {
-				slog.ErrorContext(ctx, "release dedup key", "err", err)
-			}
-			s.reject(&outs[i], rejectUnavailable, "queue unavailable, retry shortly")
+	// 4. Produce, and only then mark the ids as stored and acknowledge.
+	var toSend []int
+	var records []*kgo.Record
+	for j, i := range ask {
+		switch claims[j].State {
+		case guard.Stored:
+			s.duplicate(&outs[i])
+			continue
+		case guard.InFlight:
+			// Neither stored nor refused yet, so "duplicate" could turn out to be a lie.
+			s.reject(&outs[i], rejectUnavailable, "another request is writing this id, retry shortly")
+			outs[i].result.RetryAfterMs = time.Second.Milliseconds()
 			continue
 		}
-		outs[i].result.Status = pulsewirev1.Status_STATUS_ACCEPTED
-		s.Metrics.Events.WithLabelValues("accepted").Inc()
+		if untimed[i] {
+			events[i].OccurredAt = timestamppb.New(claims[j].At)
+		}
+		r, err := queue.Record(ctx, s.Topic, events[i])
+		if err != nil {
+			s.release(ctx, tenant, token, ids)
+			return nil, status.Error(codes.Internal, fmt.Sprintf("encode event: %v", err))
+		}
+		toSend = append(toSend, i)
+		records = append(records, r)
+	}
+	var stored, failed []string
+	if len(records) > 0 {
+		errs := s.Producer.Produce(ctx, records)
+		for j, i := range toSend {
+			id := events[i].GetId()
+			if errs[j] != nil {
+				slog.ErrorContext(ctx, "produce failed", "event_id", id, "err", errs[j])
+				s.reject(&outs[i], rejectUnavailable, "queue unavailable, retry shortly")
+				failed = append(failed, id)
+				continue
+			}
+			outs[i].result.Status = pulsewirev1.Status_STATUS_ACCEPTED
+			s.Metrics.Events.WithLabelValues("accepted").Inc()
+			stored = append(stored, id)
+		}
+	}
+	s.release(ctx, tenant, token, failed)
+	if len(stored) > 0 {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := s.Dedup.Confirm(cctx, tenant, stored); err != nil {
+			// The events are safe in Kafka. A retry after the hold ends is written
+			// again, and the copies collapse in ClickHouse.
+			slog.ErrorContext(ctx, "confirm dedup keys", "err", err)
+		}
+	}
+
+	// 5. Repeats inside the batch share the fate of the first one.
+	for _, i := range valid {
+		f := first[events[i].GetId()]
+		switch {
+		case f == i:
+		case outs[f].kind == rejectNone:
+			s.duplicate(&outs[i])
+		default:
+			s.reject(&outs[i], outs[f].kind, outs[f].result.GetError())
+		}
 	}
 	return outs, nil
+}
+
+func (s *Server) duplicate(o *outcome) {
+	o.result.Status = pulsewirev1.Status_STATUS_DUPLICATE
+	s.Metrics.Events.WithLabelValues("duplicate").Inc()
 }
 
 func (s *Server) reject(o *outcome, kind rejectKind, msg string) {
@@ -219,8 +275,14 @@ func (s *Server) reject(o *outcome, kind rejectKind, msg string) {
 	s.Metrics.Events.WithLabelValues(label).Inc()
 }
 
-func (s *Server) releaseAll(ctx context.Context, tenant string, events []*pulsewirev1.Event, idx []int) {
-	for _, i := range idx {
-		_ = s.Dedup.Release(ctx, tenant, events[i].GetId())
+func (s *Server) release(ctx context.Context, tenant, token string, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	// A fresh deadline: the write may have used up the other one.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := s.Dedup.Release(ctx, tenant, token, ids); err != nil {
+		slog.ErrorContext(ctx, "release dedup keys", "err", err) // the hold ends by itself
 	}
 }

@@ -48,7 +48,7 @@
   <section class="wrap how" aria-labelledby="how-h">
     <h2 id="how-h">How it keeps count</h2>
     <ol>
-      <li><b>Claim.</b> Redis remembers every event id for a day. A repeat is answered “duplicate” and goes no further.</li>
+      <li><b>Claim.</b> Redis holds each event id while it is written, then remembers it for a day. A repeat is answered “duplicate” and goes no further.</li>
       <li><b>Queue.</b> The API says yes only after Kafka has safely written the event.</li>
       <li><b>Store.</b> The writer ticks events off in Kafka only once ClickHouse has them, so after a crash it picks up where it left off.</li>
       <li><b>Count.</b> Totals count event ids, not rows, so a batch written twice still counts once.</li>

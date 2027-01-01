@@ -63,27 +63,94 @@ func TestRateLimiterOverride(t *testing.T) {
 	}
 }
 
-func TestDeduper(t *testing.T) {
+func claimOne(t *testing.T, d *Deduper, tenant, token string, at time.Time) Claim {
+	t.Helper()
+	c, err := d.Claim(context.Background(), tenant, token, []string{"evt_00000001"}, at)
+	if err != nil || len(c) != 1 {
+		t.Fatalf("claim: %v %v", c, err)
+	}
+	return c[0]
+}
+
+func TestDedupHoldsThenStores(t *testing.T) {
 	rdb := testRedis(t)
-	d := NewDeduper(rdb, time.Minute)
-	ctx := context.Background()
-	first, err := d.Claim(ctx, "acme", "evt_00000001")
-	if err != nil || !first {
-		t.Fatalf("first claim: %v %v", first, err)
-	}
-	again, _ := d.Claim(ctx, "acme", "evt_00000001")
-	if again {
-		t.Fatal("second claim succeeded")
-	}
-	other, _ := d.Claim(ctx, "globex", "evt_00000001")
-	if !other {
-		t.Fatal("same id in another tenant was refused")
-	}
-	if err := d.Release(ctx, "acme", "evt_00000001"); err != nil {
+	// The first call has to load the scripts.
+	if err := rdb.ScriptFlush(context.Background()).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := d.Claim(ctx, "acme", "evt_00000001"); !ok {
-		t.Fatal("claim after release refused")
+	d := NewDeduper(rdb, time.Minute, time.Minute)
+	ctx, now := context.Background(), time.UnixMilli(1_790_000_000_123).UTC()
+	ids := []string{"evt_00000001"}
+
+	if c := claimOne(t, d, "acme", "a", now); c.State != Claimed || !c.At.Equal(now) {
+		t.Fatalf("first claim: %+v", c)
+	}
+	if c := claimOne(t, d, "acme", "b", now.Add(time.Second)); c.State != InFlight {
+		t.Fatalf("claim while it is being written: %+v", c)
+	}
+	if c := claimOne(t, d, "globex", "c", now); c.State != Claimed {
+		t.Fatalf("same id in another tenant: %+v", c)
+	}
+	if err := d.Confirm(ctx, "acme", ids); err != nil {
+		t.Fatal(err)
+	}
+	if c := claimOne(t, d, "acme", "b", now); c.State != Stored {
+		t.Fatalf("claim after confirm: %+v", c)
+	}
+	// Nobody can release an id that is stored.
+	if err := d.Release(ctx, "acme", "a", ids); err != nil {
+		t.Fatal(err)
+	}
+	if c := claimOne(t, d, "acme", "b", now); c.State != Stored {
+		t.Fatalf("claim after a late release: %+v", c)
+	}
+}
+
+func TestDedupReleaseIsForTheOwnerOnly(t *testing.T) {
+	d := NewDeduper(testRedis(t), time.Minute, time.Minute)
+	ctx, now := context.Background(), time.UnixMilli(1_790_000_000_000).UTC()
+	claimOne(t, d, "acme", "a", now)
+	if err := d.Release(ctx, "acme", "b", []string{"evt_00000001"}); err != nil {
+		t.Fatal(err)
+	}
+	if c := claimOne(t, d, "acme", "b", now); c.State != InFlight {
+		t.Fatalf("another request's release freed the id: %+v", c)
+	}
+	if err := d.Release(ctx, "acme", "a", []string{"evt_00000001"}); err != nil {
+		t.Fatal(err)
+	}
+	// The retry gets the id, and the time it was first seen.
+	if c := claimOne(t, d, "acme", "b", now.Add(time.Hour)); c.State != Claimed || !c.At.Equal(now) {
+		t.Fatalf("claim after release: %+v", c)
+	}
+}
+
+// The process that claimed the id died. Its event may or may not be in Kafka,
+// so the retry must be accepted, not called a duplicate.
+func TestDedupHoldEndsWhenTheWriterDies(t *testing.T) {
+	d := NewDeduper(testRedis(t), time.Minute, 50*time.Millisecond)
+	now := time.UnixMilli(1_790_000_000_000).UTC()
+	claimOne(t, d, "acme", "a", now)
+	time.Sleep(80 * time.Millisecond)
+	if c := claimOne(t, d, "acme", "b", now.Add(time.Hour)); c.State != Claimed || !c.At.Equal(now) {
+		t.Fatalf("claim after the hold: %+v", c)
+	}
+}
+
+func BenchmarkDedupClaimBatchOf500(b *testing.B) {
+	addr := os.Getenv("PULSEWIRE_TEST_REDIS")
+	if addr == "" {
+		b.Skip("PULSEWIRE_TEST_REDIS not set")
+	}
+	d := NewDeduper(redis.NewClient(&redis.Options{Addr: addr, DB: 15}), time.Minute, time.Minute)
+	for b.Loop() {
+		ids := make([]string, 500)
+		for i := range ids {
+			ids[i] = NewToken()
+		}
+		if _, err := d.Claim(context.Background(), "bench", "t", ids, time.Now()); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

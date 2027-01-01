@@ -19,6 +19,7 @@ import (
 
 	pulsewirev1 "github.com/csjony/pulsewire/gen/pulsewire/v1"
 	"github.com/csjony/pulsewire/internal/auth"
+	"github.com/csjony/pulsewire/internal/guard"
 	"github.com/csjony/pulsewire/internal/queue"
 )
 
@@ -33,39 +34,65 @@ func (f *fakeLimiter) Allow(_ context.Context, _ string, n int) (bool, time.Dura
 	return f.allow, 250 * time.Millisecond, f.err
 }
 
+// fakeDedup keeps the same promises as guard.Deduper, without Redis.
 type fakeDedup struct {
 	mu       sync.Mutex
-	seen     map[string]bool
+	state    map[string]guard.Claim
 	released []string
 }
 
-func (f *fakeDedup) Claim(_ context.Context, tenant, id string) (bool, error) {
+func (f *fakeDedup) Claim(_ context.Context, tenant, _ string, ids []string, now time.Time) ([]guard.Claim, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	k := tenant + "/" + id
-	if f.seen[k] {
-		return false, nil
+	out := make([]guard.Claim, len(ids))
+	for i, id := range ids {
+		c, known := f.state[tenant+"/"+id]
+		if !known {
+			c = guard.Claim{State: guard.Claimed, At: now}
+			f.state[tenant+"/"+id] = guard.Claim{State: guard.InFlight, At: now}
+		}
+		out[i] = c
 	}
-	f.seen[k] = true
-	return true, nil
+	return out, nil
 }
 
-func (f *fakeDedup) Release(_ context.Context, tenant, id string) error {
+func (f *fakeDedup) Confirm(ctx context.Context, tenant string, ids []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.seen, tenant+"/"+id)
-	f.released = append(f.released, id)
-	return nil
+	for _, id := range ids {
+		f.state[tenant+"/"+id] = guard.Claim{State: guard.Stored}
+	}
+	return ctx.Err()
+}
+
+func (f *fakeDedup) Release(ctx context.Context, tenant, _ string, ids []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range ids {
+		delete(f.state, tenant+"/"+id)
+		f.released = append(f.released, id)
+	}
+	return ctx.Err()
 }
 
 type fakeProducer struct {
 	failIDs map[string]bool
+	block   chan struct{} // when set, Produce waits for it
+	started chan struct{}
+	once    sync.Once
 	sent    []*pulsewirev1.Event
 }
 
-func (f *fakeProducer) Produce(_ context.Context, records []*kgo.Record) []error {
+func (f *fakeProducer) Produce(ctx context.Context, records []*kgo.Record) []error {
+	if f.block != nil {
+		f.once.Do(func() { close(f.started) })
+		<-f.block
+	}
 	errs := make([]error, len(records))
 	for i, r := range records {
+		if errs[i] = ctx.Err(); errs[i] != nil {
+			continue
+		}
 		ev, err := queue.Decode(r)
 		if err != nil {
 			errs[i] = err
@@ -93,14 +120,14 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{
 		limiter:  &fakeLimiter{allow: true},
-		dedup:    &fakeDedup{seen: map[string]bool{}},
+		dedup:    &fakeDedup{state: map[string]guard.Claim{}},
 		producer: &fakeProducer{failIDs: map[string]bool{}},
 	}
 	keys, err := auth.ParseKeys("acme=" + auth.HashKey("key-acme"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(grpc.UnaryInterceptor(keys.UnaryInterceptor()))
+	srv := grpc.NewServer(grpc.InTapHandle(keys.TapHandle), grpc.UnaryInterceptor(keys.UnaryInterceptor()))
 	pulsewirev1.RegisterIngestServiceServer(srv, &Server{
 		Topic: "events", Limiter: h.limiter, Dedup: h.dedup, Producer: h.producer,
 		Metrics: NewMetrics(prometheus.NewRegistry()),
@@ -246,5 +273,75 @@ func TestPublishBatchSizeLimits(t *testing.T) {
 	}
 	if _, err := h.client.PublishBatch(authed(), &pulsewirev1.PublishBatchRequest{Events: big}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("oversized batch: %v", err)
+	}
+}
+
+// A client that gives up waiting retries. By then the event must be either
+// stored or free to be written again, never "duplicate" without being stored.
+func TestACallerThatHangsUpGetsTheTruthOnRetry(t *testing.T) {
+	h := newHarness(t)
+	h.producer.block, h.producer.started = make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(authed())
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.client.Publish(ctx, &pulsewirev1.PublishRequest{Event: ev("evt_00000040")})
+		done <- err
+	}()
+	<-h.producer.started
+	cancel()
+	if err := <-done; status.Code(err) != codes.Canceled {
+		t.Fatalf("first call: %v", err)
+	}
+
+	// The first write is still running: no answer yet, so "try again", not "duplicate".
+	_, err := h.client.Publish(authed(), &pulsewirev1.PublishRequest{Event: ev("evt_00000040")})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("retry during the write: %v, want Unavailable", err)
+	}
+
+	close(h.producer.block)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := h.client.Publish(authed(), &pulsewirev1.PublishRequest{Event: ev("evt_00000040")})
+		if err == nil {
+			if got := resp.GetResult().GetStatus(); got != pulsewirev1.Status_STATUS_DUPLICATE {
+				t.Fatalf("retry after the write: %v", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(h.producer.sent) != 1 {
+		t.Fatalf("written %d times, want 1", len(h.producer.sent))
+	}
+}
+
+func TestARetryWithoutATimestampKeepsTheFirstOne(t *testing.T) {
+	h := newHarness(t)
+	// An earlier request saw the event a minute ago and died before answering.
+	seen := fixedNow.Add(-time.Minute)
+	h.dedup.state["acme/evt_00000050"] = guard.Claim{State: guard.Claimed, At: seen}
+	if _, err := h.client.Publish(authed(), &pulsewirev1.PublishRequest{Event: ev("evt_00000050")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.producer.sent[0].GetOccurredAt().AsTime(); !got.Equal(seen) {
+		t.Fatalf("occurred_at = %v, want %v, so that both copies are one row", got, seen)
+	}
+}
+
+func TestARepeatInABatchSharesTheFirstOnesFate(t *testing.T) {
+	h := newHarness(t)
+	h.producer.failIDs["evt_00000060"] = true
+	resp, err := h.client.PublishBatch(authed(), &pulsewirev1.PublishBatchRequest{Events: []*pulsewirev1.Event{ev("evt_00000060"), ev("evt_00000060")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range resp.GetResults() {
+		if r.GetStatus() != pulsewirev1.Status_STATUS_REJECTED {
+			t.Errorf("result %d = %v; the event was not stored", i, r.GetStatus())
+		}
 	}
 }
