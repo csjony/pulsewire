@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulsewire: an event pipeline that keeps count when things break</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1518'/%3E%3Cpath d='M4 17h6l3-9 5 16 3-7h7' fill='none' stroke='%2334d399' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<meta name="description" content="Three minutes of traffic through a Go, Kafka and ClickHouse event pipeline, with retries, a flood and a killed writer. Replay it and see that every event is stored once.">
+<link rel="preload" href="fonts/ibm-plex-sans-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="pulse.css">
+</head>
+<body>
+<header class="wrap"><span class="brand">Pulsewire</span><a href="https://github.com/csjony/pulsewire">Source on GitHub</a></header>
+<main>
+  <div class="wrap">
+    <h1>We killed the database writer mid-traffic. No event was lost.</h1>
+    <p class="sub" id="sub">&nbsp;</p>
+  </div>
+
+  <section class="wrap" aria-label="Replay of the run">
+    <div class="deck">
+      <div class="bar">
+        <button type="button" id="play">Replay the run</button>
+        <div class="moments" id="moments" role="group" aria-label="Jump to a moment"></div>
+        <output id="clock">0:00</output>
+      </div>
+      <p class="story" id="story" aria-live="polite"></p>
+      <div class="counts" id="counts"></div>
+      <div class="charts" id="charts"></div>
+    </div>
+  </section>
+
+  <section class="wrap two">
+    <div>
+      <h2>Only the noisy customer was slowed</h2>
+      <p class="muted">Each customer may send 2,000 events a second. Events accepted, and refused in red.</p>
+      <div id="customers"></div>
+    </div>
+    <div>
+      <h2>Ask it how a customer is doing</h2>
+      <p class="muted">Answers the query API gave right after the run, from ClickHouse.</p>
+      <div class="asks"><label>Customer <select id="who"></select></label><div class="seg" id="what" role="group" aria-label="Question"></div></div>
+      <div id="answer"></div>
+      <pre id="curl" tabindex="0"></pre>
+    </div>
+  </section>
+
+  <section class="wrap how" aria-labelledby="how-h">
+    <h2 id="how-h">How it keeps count</h2>
+    <ol>
+      <li><b>Claim.</b> Redis holds each event id while it is written, then remembers it for a day. A repeat is answered “duplicate” and goes no further.</li>
+      <li><b>Queue.</b> The API says yes only after Kafka has safely written the event.</li>
+      <li><b>Store.</b> The writer ticks events off in Kafka only once ClickHouse has them, so after a crash it picks up where it left off.</li>
+      <li><b>Count.</b> Totals count event ids, not rows, so a batch written twice still counts once.</li>
+    </ol>
+    <details><summary>The same run in Grafana</summary><a href="shots/grafana.png"><img src="shots/grafana.png" width="1600" height="900" loading="lazy" alt="Four Grafana panels for the run: events per second by outcome, events per call, stored records per second and insert time"></a></details>
+  </section>
+</main>
+<footer class="wrap" id="foot"></footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
